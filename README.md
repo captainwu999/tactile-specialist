@@ -184,3 +184,4 @@ scripts/
 ├── video_imu_timing.py video↔IMU clock + rolling-shutter probe
 └── _probe.py           summary output the probes share
 ```
+# tactile-specialist
