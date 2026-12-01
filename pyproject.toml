@@ -24,6 +24,9 @@ dependencies = [
   "imageio-ffmpeg>=0.5",
 ]
 
+[project.optional-dependencies]
+replay = ["mujoco>=3.3.7,<4"]
+
 [dependency-groups]
 # CUDA backends; the linux markers keep the group empty where no CUDA wheels exist.
 gpu = [
@@ -128,6 +131,7 @@ module = [
   "imageio_ffmpeg", "imageio_ffmpeg.*",
   "torch", "torch.*", "triton", "triton.*",
   "nvidia", "nvidia.*",
+  "mujoco", "mujoco.*",
   "specialist_description", "specialist_description.*",
 ]
 ignore_missing_imports = true

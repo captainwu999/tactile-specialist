@@ -121,3 +121,10 @@ cython_debug/
 
 # model weights
 *.pt
+
+# Local raw recordings, processed datasets, and deployment logs
+/data/*
+!/data/.gitkeep
+
+# MuJoCo runtime log
+/MUJOCO_LOG.TXT
