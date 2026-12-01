@@ -7,6 +7,7 @@ Install the optional dependency with ``uv sync --extra replay``.
 import os
 import tempfile
 import time
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -15,6 +16,8 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 from scipy.spatial.transform import Rotation, Slerp
+
+from specialist.pressure_panel import PressurePanel
 
 Float64Array = npt.NDArray[np.float64]
 
@@ -218,6 +221,7 @@ def export_video(
   width: int,
   height: int,
   overwrite: bool = False,
+  panels: list[PressurePanel] | None = None,
 ) -> None:
   import av
   import mujoco
@@ -242,7 +246,14 @@ def export_video(
         for i, instant in enumerate(instants):
           scene.set_time(float(instant))
           renderer.update_scene(scene.data, camera=camera, scene_option=options)
-          frame = av.VideoFrame.from_ndarray(renderer.render(), format="rgb24")
+          image = renderer.render()
+          for x, y, panel_image in panel_images(
+            panels or [], float(instant), width, height
+          ):
+            image[y : y + panel_image.shape[0], x : x + panel_image.shape[1]] = (
+              panel_image
+            )
+          frame = av.VideoFrame.from_ndarray(image, format="rgb24")
           for packet in stream.encode(frame):
             container.mux(packet)
           if i % max(1, fps * 5) == 0:
@@ -255,9 +266,63 @@ def export_video(
   print(f"Wrote {output}")
 
 
+def load_panels(
+  state: Path, hands: Collection[str], tactile_recording: Path | None
+) -> list[PressurePanel]:
+  from specialist_dataset import schema
+  from specialist_dataset.read import Recording
+  from specialist_dataset.tactile import load_trace
+
+  panels = []
+  with Recording(state) as motion, Recording(tactile_recording or state) as source:
+    native = sorted(
+      p.rsplit("/", 1)[0]
+      for p in source.entity_paths()
+      if p.startswith("tactile/") and p.endswith("/pressure")
+    )
+    for hand in hands:
+      trace = load_trace(source, schema.state_tactile(hand))
+      if trace is None and native:
+        slot = np.asarray(motion.row(schema.state_hand(hand)).get("slot", [])).ravel()
+        if slot.size:
+          trace = load_trace(source, schema.tactile(str(slot[0])))
+        elif len(hands) == 1 and len(native) == 1:
+          trace = load_trace(source, native[0])
+        else:
+          raise ValueError(
+            "cannot associate native tactile data with hands; use a state layer with slot metadata"
+          )
+      if trace is not None:
+        panels.append(PressurePanel(trace, hand))
+  if tactile_recording is not None and not panels:
+    raise ValueError("tactile recording contains no pressure for the replay hands")
+  return panels
+
+
+def panel_images(
+  panels: list[PressurePanel],
+  instant: float,
+  width: int,
+  height: int,
+) -> Iterator[tuple[int, int, npt.NDArray[np.uint8]]]:
+  """Place panels inside the top-left of the current rendering viewport."""
+  if not panels:
+    return
+  panel_width = min(280, (width - 24) // len(panels), 2 * (height - 88) + 16)
+  if panel_width < 160:
+    return
+  for i, panel in enumerate(panels):
+    image = panel.image(instant, panel_width)
+    if image.shape[0] > height - 16 or image.shape[1] > panel_width:
+      raise ValueError("viewport is too small for the tactile pressure panel")
+    yield 8 + i * (panel_width + 8), 8, image
+
+
 @dataclass
 class Args:
   state: Path
+  # Defaults to tactile data embedded in --state; also accepts an aligned base RRD.
+  tactile_recording: Path | None = None
   # Omit to open the desktop viewer; provide an MP4 path for headless export.
   output: Path | None = None
   fps: int = 30
@@ -296,6 +361,7 @@ def main(args: Args) -> None:
   urdf = args.urdf_path or Path(get_urdf_path("specialist_handheld"))
   mjcf = args.mjcf_path or Path(get_mjcf_path("specialist_handheld"))
   motions = load_state(args.state, urdf)
+  panels = load_panels(args.state, motions, args.tactile_recording)
   start = max(m.times[0] for m in motions.values()) + args.start
   end = min(m.times[-1] for m in motions.values())
   if args.duration is not None:
@@ -307,14 +373,27 @@ def main(args: Args) -> None:
   print(f"hands={list(motions)}, window=[{start:.3f}, {end:.3f}], speed={args.speed}")
   if args.output is not None:
     export_video(
-      scene, instants, args.output, args.fps, args.width, args.height, args.overwrite
+      scene,
+      instants,
+      args.output,
+      args.fps,
+      args.width,
+      args.height,
+      args.overwrite,
+      panels,
     )
     return
 
   import mujoco.viewer
 
   scene.set_time(float(start))
-  with mujoco.viewer.launch_passive(scene.model, scene.data) as viewer:
+  with mujoco.viewer.launch_passive(
+    scene.model, scene.data, show_left_ui=not bool(panels)
+  ) as viewer:
+    if panels and not hasattr(viewer, "set_images"):
+      raise ValueError(
+        "tactile desktop overlays require MuJoCo viewer.set_images (available in the tested 3.17.0)"
+      )
     camera = scene.camera()
     with viewer.lock():
       viewer.cam.lookat[:] = camera.lookat
@@ -327,7 +406,25 @@ def main(args: Args) -> None:
       if args.loop:
         elapsed %= end - start
       with viewer.lock():
-        scene.set_time(float(min(start + elapsed, end)))
+        instant = float(min(start + elapsed, end))
+        scene.set_time(instant)
+      viewport = viewer.viewport
+      if panels and viewport is not None:
+        images = [
+          (
+            mujoco.MjrRect(
+              viewport.left + x,
+              viewport.bottom + viewport.height - y - image.shape[0],
+              image.shape[1],
+              image.shape[0],
+            ),
+            image,
+          )
+          for x, y, image in panel_images(
+            panels, instant, viewport.width, viewport.height
+          )
+        ]
+        viewer.set_images(images)
       viewer.sync()
       time.sleep(1 / args.fps)
 

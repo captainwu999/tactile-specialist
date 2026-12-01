@@ -12,10 +12,12 @@ from pathlib import Path
 
 import tyro
 from specialist_dataset import schema
+from specialist_dataset.tactile import read_csv
 
 from specialist.loader.audio_sync import sync_two_captures
 from specialist.loader.capture import probe_capture
 from specialist.loader.parse_insv import load_insv
+from specialist.loader.tactile_sync import resolve_alignment
 from specialist.record.base import (
   calibration_chunks,
   capture_chunk,
@@ -23,6 +25,7 @@ from specialist.record.base import (
   imu_chunks,
   write_base_recording,
 )
+from specialist.record.tactile import base_chunks as tactile_chunks
 from specialist.record.video import normalize_h264, video_chunks
 
 
@@ -39,6 +42,15 @@ class Args:
 
   # Clamp the session to its first N seconds, for short test conversions.
   duration: float | None = None
+
+  # Optional 10x20 ADC export, associated with input-insvs[tactile_camera].
+  tactile_csv: Path | None = None
+  tactile_camera: int = 0
+  # Event times in seconds from the CSV's first sample / first camera's clock.
+  tactile_pressure_events: tuple[float, ...] = ()
+  tactile_audio_events: tuple[float, ...] = ()
+  # Explicit t_session = t_csv_relative + offset, for reviewed/manual alignment.
+  tactile_offset: float | None = None
 
 
 _CAPTURE_STAMP = re.compile(r"_(\d{8}_\d{6})_")
@@ -57,6 +69,17 @@ def session_name(master: Path, serial: str) -> str:
 
 def main(args: Args) -> None:
   sys.stdout.reconfigure(line_buffering=True)  # type: ignore[union-attr]
+  if args.tactile_csv is None and (
+    args.tactile_pressure_events
+    or args.tactile_audio_events
+    or args.tactile_offset is not None
+    or args.tactile_camera != 0
+  ):
+    raise ValueError("tactile alignment arguments require --tactile-csv")
+  if args.tactile_csv is not None and not 0 <= args.tactile_camera < len(
+    args.input_insvs
+  ):
+    raise ValueError("--tactile-camera must index an input capture, starting at 0")
   loaded = [load_insv(master) for master in args.input_insvs]
   serials = [str(insv.capture.get("serial_number", "")) for insv in loaded]
   slots = schema.camera_slots(serials)
@@ -87,6 +110,19 @@ def main(args: Args) -> None:
 
   video_streams = []
   sidecars = []
+  if args.tactile_csv is not None:
+    trace = read_csv(args.tactile_csv)
+    alignment = resolve_alignment(
+      trace,
+      args.input_insvs[0],
+      args.tactile_pressure_events,
+      args.tactile_audio_events,
+      args.tactile_offset,
+    )
+    sidecars += tactile_chunks(trace, slots[args.tactile_camera], alignment, window)
+    print(
+      f"tactile: t_session={alignment.scale:.9f}*t_csv{alignment.offset:+.6f}s ({alignment.method})"
+    )
   with tempfile.TemporaryDirectory(prefix="remux-") as tmp:
     for master, capture, insv, slot, offset, confidence in zip(
       args.input_insvs, captures, loaded, slots, offsets, confidences, strict=True

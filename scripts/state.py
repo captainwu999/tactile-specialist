@@ -48,6 +48,7 @@ from specialist_dataset.state import (
 from specialist.record.asset import resolve_urdf_path, urdf_sha
 from specialist.record.layer import git_sha
 from specialist.record.session import SessionRecording, fps_from_times
+from specialist.record.tactile import state_chunks as tactile_state_chunks
 from specialist.vi_ba.features import cpu_budget
 from specialist.vi_ba.geometry import canonical
 from specialist.vi_ba.single_camera import stage_timer
@@ -438,6 +439,8 @@ def main(args: Args) -> None:
       opened,
       width,
     )
+    with Recording(args.base) as base:
+      chunks += tactile_state_chunks(base, slot, hand, state[0], all_rows[held])
     print(
       f"  {hand} ({slot}): {len(blobs)} images, {sum(map(len, blobs)) / 1e6:.1f} MB, "
       f"rows [{lo}, {hi}]"

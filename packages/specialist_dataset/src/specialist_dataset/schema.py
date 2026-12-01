@@ -99,6 +99,14 @@ def video(slot: str, name: str) -> str:
 HANDS = ("left", "right")
 
 
+def tactile(slot: str) -> str:
+  return f"tactile/{slot}"
+
+
+def state_tactile(hand: str) -> str:
+  return f"{state_hand(hand)}/tactile"
+
+
 def state_hand(hand: str) -> str:
   """What the policy sees of one hand, with the camera slot as a value."""
   return f"{STATE}/{hand}"

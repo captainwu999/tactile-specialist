@@ -416,3 +416,80 @@ ls data/processed/synthetic_demo/replay/demo.mp4
 - [标记族](packages/specialist_dataset/src/specialist_dataset/fiducials.py)、[求解参数](src/specialist/vi_ba/configs.py)
 - [state 生成](scripts/state.py)、[手势与插值条件](packages/specialist_dataset/src/specialist_dataset/state.py)
 - [MuJoCo 回放](scripts/replay.py)、[模型仓库](https://github.com/specialist-ai/specialist_description)
+
+
+## 触觉 CSV、音频事件对齐与压力回放
+
+新增入口 `scripts/tactile.py` 可以独立转换 10×20 ADC CSV。`scripts/convert.py` 可以把同一份触觉数据写入相机 base 层，`scripts/state.py` 随后自动把它映射到所属手的 state 行。已有的无触觉数据流程仍可直接运行。
+
+CSV 使用 UTF-8 或带 BOM 的 UTF-8，第一行是 `Rows,10,Cols,20`，随后是 `Timestamp,SensorType,r1c1,...,r10c20`。时间必须严格递增。矩阵按行排列，显示时 r1 在上、c1 在左。当前数值单位是 ADC，热图色阶在整段回放中固定。
+
+### 先测试 CSV 接入
+
+在 tiger5090 上运行下列命令。显式 `--offset 0` 将 CSV 第一帧放在会话第 0 秒，仅用于接入测试。真实同步需要下节的事件锚点或配套音频。
+
+```bash
+cd /home/zilu/tactile-specialist
+.venv/bin/python scripts/tactile.py \
+  --csv data/raw/tactile/ADC_10x20_20261201_153413.csv \
+  --output data/processed/tactile_test/tactile.rrd \
+  --offset 0
+```
+
+转换后可使用 Rerun 查看 `tactile/cam00/pressure`。每条样本存 200 个原始 ADC 值，同时保存 `valid` 和 `features`。特征顺序为 ADC 总和、最大 ADC、非零采样点数。CSV 中的绝对时间保存在 `source_start`，同步计算使用相对第一帧的秒数。
+
+### 用夹取压力与声音建立时间对应
+
+自动模式适用于压力曲线中有一个明显上升事件、音频中有一个对应明显瞬态的录制。夹取动作应直接产生可辨认的声音，声音与接触之间的人为延迟会成为同步误差。建议留出未接触的开头，并保证事件前后的采样完整。
+
+```bash
+.venv/bin/python scripts/convert.py \
+  --input-insvs /path/to/camera_00.insv \
+  --output-dir data/processed/session \
+  --tactile-csv /path/to/ADC_10x20.csv \
+  --tactile-camera 0
+```
+
+`--tactile-camera` 是 `--input-insvs` 中从 0 开始的相机下标。自动检测使用第一台输入相机的音轨作为会话时钟。多台相机继续使用原来的相机间音频同步流程。
+
+自动模式使用总 ADC 的正向变化率识别压力事件，使用音频 RMS 的突变识别声音事件。缺少明显事件、存在多个相近强度的候选事件、压力变化落在采样断档中或音轨时间戳中断时会拒绝自动对齐，需提供经核对的事件时间。
+
+例如 CSV 的夹取发生在第 2 秒，相机音轨中对应声音位于第 5 秒时，使用以下参数。
+
+```bash
+--tactile-pressure-events 2 --tactile-audio-events 5
+```
+
+此时 `t_session = t_csv + 3`。如果开头、结尾都有同步事件，可以提供两对锚点来估计时钟漂移。
+
+```bash
+--tactile-pressure-events 2 62 --tactile-audio-events 5 65.03
+```
+
+此时 `t_session = 1.0005 * t_csv + 2.999`。事件时间必须来自同一次录制且一一对应。压力锚点相对 CSV 第一帧计时，声音锚点使用第一台输入相机的音轨时钟。对齐参数、检测方法和事件锚点存于 base 层的 `tactile/<slot>` 元数据。
+
+### state 数据和 MuJoCo 左上角面板
+
+按原来的命令生成 state 层即可。每只手的新字段位于 `state/<hand>/tactile`，压力矩阵在 state 行上做线性插值。超出 CSV 覆盖范围、跨越超过 3 倍中位采样间隔的空缺、或插值端点无效时，矩阵保存 NaN，`valid` 保存 0。有效样本的 `valid` 是 1。训练时需使用这个标记屏蔽无效压力。触觉覆盖较短时，已有运动序列继续保留。
+
+state 层包含触觉时，正常回放命令自动显示压力热图。
+
+```bash
+.venv/bin/python scripts/replay.py --state /path/to/state.rrd
+.venv/bin/python scripts/replay.py --state /path/to/state.rrd \
+  --output data/processed/pressure_replay.mp4
+```
+
+已有 state 文件可以额外指定带有对齐触觉的 base 或 tactile RRD。
+
+```bash
+.venv/bin/python scripts/replay.py --state /path/to/state.rrd \
+  --tactile-recording /path/to/base_or_tactile.rrd \
+  --output data/processed/pressure_replay.mp4
+```
+
+面板显示 10×20 热图、总 ADC、最大 ADC 和固定色阶。没有当前有效样本时显示 `NO TACTILE DATA`。桌面版使用 MuJoCo 的 `viewer.set_images`，已验证服务器安装的 MuJoCo 3.17.0 提供此接口。MP4 版把相同图像叠加到渲染帧左上角。桌面窗口缩小时会调整面板尺寸，窗口过小时暂时隐藏热图。
+
+### 本轮验证范围
+
+用户样例共有 27 帧，覆盖 1.552 秒，中位采样间隔约 60 毫秒。原始 CSV 已放入忽略的 `data/raw/tactile/`。目前没有对应的同一次录制音轨，真实同步精度待采集后验证。示例演示 `data/processed/tactile_demo/` 使用真实 CSV 和合成运动，时间偏移显式设为 2 秒。它用于检查数据链路和显示。
